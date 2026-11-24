@@ -7,7 +7,19 @@ vars:
 tasks:
   check:
     desc: Format check, race tests, and lint.
-    deps: [fmtcheck, test, lint]
+    deps: [fmtcheck, test, lint, server]
+
+  server:
+    desc: Build, race-test, and lint the email-signup server module.
+    cmds:
+      - |
+        (
+          set -e
+          cd server
+          go build ./...
+          go test -race ./...
+          {{.GOLANGCI_LINT}} run ./...
+        )
 
   fmtcheck:
     desc: Fail if any Go file is not gofmt-clean.

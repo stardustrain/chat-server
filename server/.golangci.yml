@@ -1,0 +1,55 @@
+version: "2"
+
+linters:
+  default: none
+  enable:
+    - depguard
+    - errcheck
+    - govet
+    - staticcheck
+
+  settings:
+    depguard:
+      rules:
+        # The server entry point wires the HTTP layer, the app service, and the
+        # Postgres adapter.
+        server:
+          list-mode: strict
+          files:
+            - "${config-path}/cmd/server/*.go"
+          allow:
+            - $gostd
+            - example.com/chat-server/server/internal/app
+            - example.com/chat-server/server/internal/adapter/postgres
+            - example.com/chat-server/server/internal/httpapi
+        # The app layer depends on the standard library only.
+        app:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/app/*.go"
+          allow:
+            - $gostd
+        # The HTTP layer depends on the standard library and the app domain.
+        httpapi:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/httpapi/*.go"
+          allow:
+            - $gostd
+            - example.com/chat-server/server/internal/app
+        # The Postgres adapter may use the standard library, the app domain for
+        # its error sentinels, pgx, and bcrypt.
+        postgres:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/adapter/postgres/*.go"
+          allow:
+            - $gostd
+            - example.com/chat-server/server/internal/app
+            - github.com/jackc/pgx/v5
+            - github.com/jackc/pgx/v5/pgconn
+            - github.com/jackc/pgx/v5/pgxpool
+            - golang.org/x/crypto/bcrypt
+
+  # New package paths need their own single-level rule (depguard does not match
+  # a file inside a directory with `**/*`); see the core config.
