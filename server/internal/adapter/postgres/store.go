@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -38,18 +40,56 @@ func (s *Store) Close() error {
 	return nil
 }
 
-func (s *Store) CreateUser(ctx context.Context, email, nickname, passwordHash, id string) error {
-	const stmt = `INSERT INTO users (id, email, nickname, password_hash, created_at)
-		VALUES ($1, $2, $3, $4, now())`
-	_, err := s.pool.Exec(ctx, stmt, id, email, nickname, passwordHash)
+func (s *Store) CreateUserAndSession(ctx context.Context, email, nickname, passwordHash, userID, tokenDigest string, ttl time.Duration) error {
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
+		return fmt.Errorf("postgres: begin tx: %w", err)
+	}
+	defer func() {
+		_ = tx.Rollback(ctx)
+	}()
+
+	const insertUser = `INSERT INTO users (id, email, nickname, password_hash, created_at)
+		VALUES ($1, $2, $3, $4, now())`
+	if _, err := tx.Exec(ctx, insertUser, userID, email, nickname, passwordHash); err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
 			return app.ErrEmailExists
 		}
 		return fmt.Errorf("postgres: create user: %w", err)
 	}
+
+	const insertSession = `INSERT INTO sessions (user_id, token_digest, expires_at, created_at)
+		VALUES ($1, $2, now() + $3::interval, now())`
+	if _, err := tx.Exec(ctx, insertSession, userID, tokenDigest, duration(ttl)); err != nil {
+		return fmt.Errorf("postgres: create session: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("postgres: commit tx: %w", err)
+	}
 	return nil
+}
+
+func (s *Store) GetUserByDigest(ctx context.Context, digest string) (string, error) {
+	const stmt = `SELECT user_id FROM sessions
+		WHERE token_digest = $1 AND expires_at > now()
+		ORDER BY created_at DESC
+		LIMIT 1`
+	var userID string
+	err := s.pool.QueryRow(ctx, stmt, digest).Scan(&userID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", app.ErrSessionNotFound
+	}
+	if err != nil {
+		return "", fmt.Errorf("postgres: get user by digest: %w", err)
+	}
+	return userID, nil
+}
+
+func duration(d time.Duration) string {
+	secs := int64(d / time.Second)
+	return fmt.Sprintf("%d seconds", secs)
 }
 
 func Migrate(ctx context.Context, dsn, sql string) error {

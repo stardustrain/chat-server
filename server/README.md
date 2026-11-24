@@ -2,7 +2,8 @@
 
 이메일 가입 엔드포인트를 제공하는 독립 Go 모듈(`example.com/chat-server/server`)이다.
 코어(`example.com/chat-server`)는 stdlib-only로 그대로 두고, DB·비밀번호
-해싱과 같은 인프라 의존은 이 모듈 안에 둔다. 가입은 로그인(LOU-7)과 분리된다.
+해싱과 같은 인프라 의존은 이 모듈 안에 둔다. 가입(LOU-6)은 세션 발행(LOU-7)과
+함께 동작한다.
 
 ## 구성
 
@@ -13,10 +14,13 @@
 | `internal/httpapi` | 표준 라이브러리, `internal/app` |
 | `internal/adapter/postgres` | 표준 라이브러리, `internal/app`, pgx, `golang.org/x/crypto/bcrypt` |
 | `migrations/0001_init.sql` | `users` 테이블 생성(이메일 UNIQUE) |
+| `migrations/0002_sessions.sql` | `sessions` 테이블 생성(digest UNIQUE, `expires_at`) |
 
 `internal/app`는 `UserStore`·`Hasher` 인터페이스만 의존한다. postgres
 어댑터는 `UserStore`를, `Hasher`는 bcrypt를 구현한다. `httpapi`는
-`Signuper` 인터페이스를 사용해 `app.Service`와 결합된다.
+`Signuper`·`Sessioner` 인터페이스를 사용해 `app.Service`와 결합된다.
+가입 성공 시 `app.Service`는 사용자와 세션을 하나의 트랜잭션에 원자적으로
+저장하고 불투명 token을 반환한다.
 
 ## 엔드포인트
 
@@ -33,8 +37,18 @@
   한 행만 보장).
 - 닉네임은 중복을 허용한다.
 - 성공은 `201`이며 본문은 `{"user_id": "<uuid>"}`만 반환한다.
-  인증 cookie·token은 생성·반환하지 않는다.
-- 비밀번호 해시·시크릿은 로그·응답에 노출하지 않는다.
+- 성공 시 서버측 PostgreSQL 세션과 함께 `Set-Cookie: session`을 발행한다.
+  token은 `crypto/rand`로 만든 32 바이트 불투명 값이며 응답 본문에 노출되지
+  않는다. DB에는 SHA-256 다이제스트만 저장한다.
+- 인증 실패(400/409/500)에는 cookie를 발행하지 않는다.
+- 비밀번호 해시·시크릿·raw token은 로그·응답에 노출하지 않는다.
+
+`GET /me` — `session` cookie가 있는 요청의 user_id를 반환한다:
+
+- 유효한 cookie는 `200`이며 본문은 `{"user_id": "<uuid>"}`를 반환한다.
+- cookie가 없거나, 값이 비어 있거나, 알 수 없거나, 만료된 cookie는 `401`이다.
+- 만료는 DB가 강제한다(`expires_at > now()`). cookie lifetime과 동일하게
+  7일로 설정된다.
 
 ## DB 스키마
 
@@ -51,6 +65,29 @@ CREATE TABLE IF NOT EXISTS users (
 );
 ```
 
+`migrations/0002_sessions.sql`은 `sessions` 테이블을 만든다. 세션 token은
+`crypto/rand` 32 바이트 불투명 값이고 DB에는 SHA-256 다이제스트만 저장한다.
+만료(`expires_at`)는 가입 시 7일로 설정되며 조회 시 `expires_at > now()`로
+DB가 강제한다.
+
+```sql
+CREATE TABLE IF NOT EXISTS sessions (
+    user_id      uuid        NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    token_digest text        NOT NULL UNIQUE,
+    expires_at   timestamptz NOT NULL,
+    created_at   timestamptz NOT NULL DEFAULT now()
+);
+```
+
+가입과 세션 발행은 하나의 트랜잭션에 원자적으로 이루어진다. 사용자 삽입이
+실패하면(이메일 중복 등) 세션은 남지 않는다.
+
+## 쿠키
+
+`Set-Cookie: session`은 `HttpOnly`, `SameSite=Lax`, `Path=/`로 발행되며
+Max-Age가 7일(세션 만료와 동일)이다. `Secure` 속성은 로컬 HTTP에서는
+끄고, 프로덕션 HTTPS에서는 켜야 한다.
+
 ## 실행
 
 진입점은 시작 시 `MIGRATIONS` 디렉터리의 `.sql`을 순서대로 실행해(기본
@@ -58,7 +95,9 @@ CREATE TABLE IF NOT EXISTS users (
 `SIGINT`/`SIGTERM`을 받아 graceful shutdown 한다.
 
 환경 변수: `ADDR`(기본 `127.0.0.1:8080`), `DATABASE_URL`(필수),
-`MIGRATIONS`(기본 `migrations`).
+`MIGRATIONS`(기본 `migrations`), `COOKIE_NAME`(기본 `session`),
+`COOKIE_SECURE`(기본 `false`; 프로덕션 HTTPS에서는 `true`로 설정해
+`Secure` cookie를 발행한다).
 
 테스트는 표준 `testing`으로 작성했다. Postgres가 필요한 통합 테스트는
 `PGTEST_URL`(또는 `DATABASE_URL`)이 없으면 스킵한다.

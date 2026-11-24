@@ -48,7 +48,10 @@ func run(ctx context.Context) error {
 	}()
 
 	svc := app.New(store, postgres.NewHasher())
-	handler := httpapi.New(svc)
+	handler := httpapi.New(httpapi.Config{
+		CookieName: env("COOKIE_NAME", httpapi.DefaultCookieName),
+		Secure:     secureCookie(),
+	}, svc, svc)
 
 	return serve(srvFor(addr, handler), ctx, addr)
 }
@@ -135,4 +138,13 @@ func env(key, def string) string {
 		return v
 	}
 	return def
+}
+
+func secureCookie() bool {
+	switch strings.ToLower(env("COOKIE_SECURE", "false")) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
 }

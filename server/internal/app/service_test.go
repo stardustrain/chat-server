@@ -5,14 +5,19 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 )
 
 type fakeStore struct {
-	created []userRow
-	err     error
-	ctx     context.Context
-	calls   int
-	byEmail map[string]bool
+	created      []userRow
+	session      sessionRow
+	err          error
+	ctx          context.Context
+	calls        int
+	byEmail      map[string]bool
+	getUser      string
+	getUserErr   error
+	getUserCalls int
 }
 
 type userRow struct {
@@ -22,14 +27,21 @@ type userRow struct {
 	passwordHash string
 }
 
+type sessionRow struct {
+	userID      string
+	tokenDigest string
+	ttl         time.Duration
+}
+
 type ctxKey string
 
 const markerKey ctxKey = "marker"
 
-func (f *fakeStore) CreateUser(ctx context.Context, email, nickname, passwordHash, id string) error {
+func (f *fakeStore) CreateUserAndSession(ctx context.Context, email, nickname, passwordHash, id, tokenDigest string, ttl time.Duration) error {
 	f.calls++
 	f.ctx = ctx
 	f.created = append(f.created, userRow{id: id, email: email, nickname: nickname, passwordHash: passwordHash})
+	f.session = sessionRow{userID: id, tokenDigest: tokenDigest, ttl: ttl}
 	if f.byEmail != nil && f.byEmail[email] {
 		return ErrEmailExists
 	}
@@ -37,6 +49,11 @@ func (f *fakeStore) CreateUser(ctx context.Context, email, nickname, passwordHas
 		f.byEmail[email] = true
 	}
 	return f.err
+}
+
+func (f *fakeStore) GetUserByDigest(ctx context.Context, digest string) (string, error) {
+	f.getUserCalls++
+	return f.getUser, f.getUserErr
 }
 
 type recordingHasher struct {
@@ -61,15 +78,18 @@ func TestSignup(t *testing.T) {
 		hasher := &recordingHasher{hash: "$2b$10$hashed"}
 		svc := New(store, hasher)
 
-		id, err := svc.Signup(context.Background(), "a@b.com", "secret", "nick")
+		res, err := svc.Signup(context.Background(), "a@b.com", "secret", "nick")
 		if err != nil {
 			t.Fatalf("Signup: %v", err)
 		}
-		if id == "" || len(id) != 36 {
-			t.Fatalf("id = %q, want a 36-char uuid", id)
+		if res.UserID == "" || len(res.UserID) != 36 {
+			t.Fatalf("id = %q, want a 36-char uuid", res.UserID)
+		}
+		if res.Token == "" || len(res.Token) != 64 {
+			t.Fatalf("token = %q, want a 64-char opaque token", res.Token)
 		}
 		if store.calls != 1 {
-			t.Fatalf("CreateUser calls = %d, want 1", store.calls)
+			t.Fatalf("CreateUserAndSession calls = %d, want 1", store.calls)
 		}
 		row := store.created[0]
 		if row.email != "a@b.com" {
@@ -81,8 +101,26 @@ func TestSignup(t *testing.T) {
 		if row.passwordHash != "$2b$10$hashed" {
 			t.Fatalf("stored hash = %q, want the bcrypt output, never the plaintext", row.passwordHash)
 		}
-		if row.id != id {
-			t.Fatalf("stored id = %q, want returned id %q", row.id, id)
+		if row.id != res.UserID {
+			t.Fatalf("stored id = %q, want returned id %q", row.id, res.UserID)
+		}
+		if store.session.userID != res.UserID {
+			t.Fatalf("session user id = %q, want %q", store.session.userID, res.UserID)
+		}
+		if store.session.tokenDigest == res.Token {
+			t.Fatal("stored token digest must not equal the raw token")
+		}
+		if store.session.tokenDigest != tokenDigest(res.Token) {
+			t.Fatalf("stored digest = %q, want %q", store.session.tokenDigest, tokenDigest(res.Token))
+		}
+		if store.session.ttl != SessionTTL {
+			t.Fatalf("stored ttl = %v, want %v", store.session.ttl, SessionTTL)
+		}
+	})
+
+	t.Run("session ttl is 7 days", func(t *testing.T) {
+		if SessionTTL != 7*24*time.Hour {
+			t.Fatalf("SessionTTL = %v, want 7 days", SessionTTL)
 		}
 	})
 
@@ -242,6 +280,74 @@ func TestSignup(t *testing.T) {
 			t.Fatal("store did not receive the caller context")
 		}
 	})
+}
+
+func TestUserByToken(t *testing.T) {
+	t.Run("returns user id for a known digest", func(t *testing.T) {
+		store := &fakeStore{getUser: "user-123"}
+		svc := New(store, &recordingHasher{hash: "h"})
+		uid, err := svc.UserByToken(context.Background(), "abc")
+		if err != nil {
+			t.Fatalf("UserByToken: %v", err)
+		}
+		if uid != "user-123" {
+			t.Fatalf("UserByToken = %q, want user-123", uid)
+		}
+	})
+
+	t.Run("empty token yields ErrSessionNotFound without store call", func(t *testing.T) {
+		store := &fakeStore{}
+		svc := New(store, &recordingHasher{})
+		_, err := svc.UserByToken(context.Background(), "")
+		if !errors.Is(err, ErrSessionNotFound) {
+			t.Fatalf("expected ErrSessionNotFound, got %v", err)
+		}
+		if store.getUserCalls != 0 {
+			t.Fatalf("store must not be consulted for an empty token, got %d calls", store.getUserCalls)
+		}
+	})
+
+	t.Run("not-found propagates ErrSessionNotFound", func(t *testing.T) {
+		store := &fakeStore{getUserErr: ErrSessionNotFound}
+		svc := New(store, &recordingHasher{})
+		_, err := svc.UserByToken(context.Background(), "unknown")
+		if !errors.Is(err, ErrSessionNotFound) {
+			t.Fatalf("expected ErrSessionNotFound, got %v", err)
+		}
+	})
+}
+
+func TestTokenUniqueness(t *testing.T) {
+	seen := map[string]bool{}
+	for i := 0; i < 1000; i++ {
+		token, err := newToken()
+		if err != nil {
+			t.Fatalf("newToken: %v", err)
+		}
+		if len(token) != 64 {
+			t.Fatalf("token = %q, want 64 hex chars (32 bytes)", token)
+		}
+		if seen[token] {
+			t.Fatalf("newToken returned a duplicate: %q", token)
+		}
+		seen[token] = true
+	}
+}
+
+func TestTokenDigest(t *testing.T) {
+	d1 := tokenDigest("secret-token")
+	if len(d1) != 64 {
+		t.Fatalf("digest = %q, want 64 hex chars (sha256)", d1)
+	}
+	if d1 == "secret-token" {
+		t.Fatal("digest must not equal the raw token")
+	}
+	if tokenDigest("secret-token") != d1 {
+		t.Fatal("tokenDigest must be deterministic")
+	}
+	if tokenDigest("other") == d1 {
+		t.Fatal("distinct tokens must produce distinct digests")
+	}
 }
 
 func TestNewID(t *testing.T) {

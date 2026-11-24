@@ -14,18 +14,38 @@ import (
 
 type fakeSignuper struct {
 	err   error
-	id    string
+	res   app.SignupResult
 	got   signupRequest
 	calls int
 }
 
-func (f *fakeSignuper) Signup(_ context.Context, email, password, nickname string) (string, error) {
+func (f *fakeSignuper) Signup(_ context.Context, email, password, nickname string) (app.SignupResult, error) {
 	f.calls++
 	f.got = signupRequest{Email: email, Password: password, Nickname: nickname}
 	if f.err != nil {
+		return app.SignupResult{}, f.err
+	}
+	return f.res, nil
+}
+
+type fakeSessioner struct {
+	err    error
+	userID string
+	got    string
+	calls  int
+}
+
+func (f *fakeSessioner) UserByToken(_ context.Context, token string) (string, error) {
+	f.calls++
+	f.got = token
+	if f.err != nil {
 		return "", f.err
 	}
-	return f.id, nil
+	return f.userID, nil
+}
+
+func newHandler(s Signuper, session Sessioner) http.Handler {
+	return New(Config{Secure: false}, s, session)
 }
 
 func doSignup(t *testing.T, s http.Handler, body string) *httptest.ResponseRecorder {
@@ -38,8 +58,8 @@ func doSignup(t *testing.T, s http.Handler, body string) *httptest.ResponseRecor
 }
 
 func TestSignupSuccess(t *testing.T) {
-	f := &fakeSignuper{id: "11111111-1111-4111-8111-111111111111"}
-	h := New(f)
+	f := &fakeSignuper{res: app.SignupResult{UserID: "11111111-1111-4111-8111-111111111111", Token: "opaque-token-xyz"}}
+	h := newHandler(f, nil)
 
 	rec := doSignup(t, h, `{"email":"a@b.com","password":"secret","nickname":"nick"}`)
 
@@ -51,8 +71,8 @@ func TestSignupSuccess(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
 		t.Fatalf("decode: %v", err)
 	}
-	if out["user_id"] != f.id {
-		t.Fatalf("user_id = %v, want %q", out["user_id"], f.id)
+	if out["user_id"] != f.res.UserID {
+		t.Fatalf("user_id = %v, want %q", out["user_id"], f.res.UserID)
 	}
 	if _, leaked := out["password"]; leaked {
 		t.Fatalf("response leaks password field: %v", out)
@@ -66,9 +86,29 @@ func TestSignupSuccess(t *testing.T) {
 	if _, leaked := out["cookie"]; leaked {
 		t.Fatalf("response leaks a cookie field: %v", out)
 	}
-	resp := rec.Result()
-	if len(resp.Cookies()) != 0 {
-		t.Fatalf("response set %d cookies, want none", len(resp.Cookies()))
+
+	cookies := rec.Result().Cookies()
+	if len(cookies) != 1 {
+		t.Fatalf("response set %d cookies, want 1", len(cookies))
+	}
+	c := cookies[0]
+	if c.Name != "session" {
+		t.Fatalf("cookie name = %q, want session", c.Name)
+	}
+	if c.Value != "opaque-token-xyz" {
+		t.Fatalf("cookie value = %q, want the raw opaque token", c.Value)
+	}
+	if !c.HttpOnly {
+		t.Fatalf("cookie must be HttpOnly")
+	}
+	if c.SameSite != http.SameSiteLaxMode {
+		t.Fatalf("cookie SameSite = %v, want Lax", c.SameSite)
+	}
+	if c.Path != "/" {
+		t.Fatalf("cookie path = %q, want /", c.Path)
+	}
+	if c.Secure {
+		t.Fatalf("cookie must not be Secure on local HTTP")
 	}
 	if got := rec.Header().Get("Cache-Control"); got == "" {
 		t.Fatalf("expected Cache-Control: no-store, got %q", got)
@@ -76,6 +116,31 @@ func TestSignupSuccess(t *testing.T) {
 
 	if f.got.Email != "a@b.com" || f.got.Password != "secret" || f.got.Nickname != "nick" {
 		t.Fatalf("forwarded request = %+v", f.got)
+	}
+}
+
+func TestSignupSuccessSecureCookie(t *testing.T) {
+	f := &fakeSignuper{res: app.SignupResult{UserID: "id", Token: "tok"}}
+	h := New(Config{Secure: true}, f, nil)
+
+	rec := doSignup(t, h, `{"email":"a@b.com","password":"secret","nickname":"nick"}`)
+
+	cookies := rec.Result().Cookies()
+	if len(cookies) != 1 {
+		t.Fatalf("response set %d cookies, want 1", len(cookies))
+	}
+	if !cookies[0].Secure {
+		t.Fatalf("cookie must be Secure when configured for production HTTPS")
+	}
+}
+
+func TestSignupSuccessCookieMaxAgeMatchesTTL(t *testing.T) {
+	f := &fakeSignuper{res: app.SignupResult{UserID: "id", Token: "tok"}}
+	h := newHandler(f, nil)
+	rec := doSignup(t, h, `{"email":"a@b.com","password":"secret","nickname":"nick"}`)
+	c := rec.Result().Cookies()[0]
+	if c.MaxAge != int(app.SessionTTL.Seconds()) {
+		t.Fatalf("cookie MaxAge = %d, want %d (7 days)", c.MaxAge, int(app.SessionTTL.Seconds()))
 	}
 }
 
@@ -95,7 +160,7 @@ func TestSignupMissingField(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			f := &fakeSignuper{}
-			h := New(f)
+			h := newHandler(f, nil)
 			rec := doSignup(t, h, c.body)
 			if rec.Code != http.StatusBadRequest {
 				t.Fatalf("status = %d, want %d", rec.Code, http.StatusBadRequest)
@@ -103,22 +168,28 @@ func TestSignupMissingField(t *testing.T) {
 			if f.calls != 0 {
 				t.Fatalf("Signup must not be called for a malformed request, got %d calls", f.calls)
 			}
+			if len(rec.Result().Cookies()) != 0 {
+				t.Fatalf("failed signup must not set a cookie, got %d", len(rec.Result().Cookies()))
+			}
 		})
 	}
 }
 
 func TestSignupInvalidEmail(t *testing.T) {
 	f := &fakeSignuper{err: app.ErrInvalidEmail}
-	h := New(f)
+	h := newHandler(f, nil)
 	rec := doSignup(t, h, `{"email":"bad","password":"secret","nickname":"nick"}`)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, want %d", rec.Code, http.StatusBadRequest)
+	}
+	if len(rec.Result().Cookies()) != 0 {
+		t.Fatalf("failed signup must not set a cookie, got %d", len(rec.Result().Cookies()))
 	}
 }
 
 func TestSignupPasswordTooLong(t *testing.T) {
 	f := &fakeSignuper{err: app.ErrPasswordTooLong}
-	h := New(f)
+	h := newHandler(f, nil)
 	rec := doSignup(t, h, `{"email":"a@b.com","password":"x","nickname":"nick"}`)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, want %d", rec.Code, http.StatusBadRequest)
@@ -127,16 +198,19 @@ func TestSignupPasswordTooLong(t *testing.T) {
 
 func TestSignupDuplicateEmail(t *testing.T) {
 	f := &fakeSignuper{err: app.ErrEmailExists}
-	h := New(f)
+	h := newHandler(f, nil)
 	rec := doSignup(t, h, `{"email":"a@b.com","password":"secret","nickname":"nick"}`)
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("status = %d, want %d", rec.Code, http.StatusConflict)
+	}
+	if len(rec.Result().Cookies()) != 0 {
+		t.Fatalf("duplicate-email signup must not set a cookie, got %d", len(rec.Result().Cookies()))
 	}
 }
 
 func TestSignupInternalError(t *testing.T) {
 	f := &fakeSignuper{err: errors.New("db down")}
-	h := New(f)
+	h := newHandler(f, nil)
 	rec := doSignup(t, h, `{"email":"a@b.com","password":"secret","nickname":"nick"}`)
 	if rec.Code != http.StatusInternalServerError {
 		t.Fatalf("status = %d, want %d", rec.Code, http.StatusInternalServerError)
@@ -144,11 +218,14 @@ func TestSignupInternalError(t *testing.T) {
 	if strings.Contains(rec.Body.String(), "db down") {
 		t.Fatalf("response leaks internal error detail: %q", rec.Body.String())
 	}
+	if len(rec.Result().Cookies()) != 0 {
+		t.Fatalf("failed signup must not set a cookie, got %d", len(rec.Result().Cookies()))
+	}
 }
 
 func TestSignupMalformedJSON(t *testing.T) {
 	f := &fakeSignuper{}
-	h := New(f)
+	h := newHandler(f, nil)
 	for _, body := range []string{`{not json`, `{}`, `{"email":"a@b.com","password":"pw","nickname":"n"} trailing`, `{"email":"a@b.com","password":"pw","nickname":"n"}{"email":"x@y.com"}`} {
 		rec := doSignup(t, h, body)
 		if rec.Code != http.StatusBadRequest {
@@ -157,13 +234,16 @@ func TestSignupMalformedJSON(t *testing.T) {
 		if f.calls != 0 {
 			t.Fatalf("Signup must not be called for body %q, got %d calls", body, f.calls)
 		}
+		if len(rec.Result().Cookies()) != 0 {
+			t.Fatalf("malformed body must not set a cookie, got %d", len(rec.Result().Cookies()))
+		}
 		f.calls = 0
 	}
 }
 
 func TestSignupMethodNotAllowed(t *testing.T) {
 	f := &fakeSignuper{}
-	h := New(f)
+	h := newHandler(f, nil)
 	req := httptest.NewRequest(http.MethodGet, "/signup", nil)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -172,11 +252,63 @@ func TestSignupMethodNotAllowed(t *testing.T) {
 	}
 }
 
-func TestSignupNoCookieSet(t *testing.T) {
-	f := &fakeSignuper{id: "id"}
-	h := New(f)
-	rec := doSignup(t, h, `{"email":"a@b.com","password":"secret","nickname":"nick"}`)
-	for _, c := range rec.Result().Cookies() {
-		t.Fatalf("response set cookie %q", c.Name)
+func TestMeReturnsUserID(t *testing.T) {
+	session := &fakeSessioner{userID: "11111111-1111-4111-8111-111111111111"}
+	h := newHandler(nil, session)
+
+	req := httptest.NewRequest(http.MethodGet, "/me", nil)
+	req.AddCookie(&http.Cookie{Name: "session", Value: "opaque-token"})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusOK)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if out["user_id"] != "11111111-1111-4111-8111-111111111111" {
+		t.Fatalf("user_id = %v, want the session user id", out["user_id"])
+	}
+	if session.got != "opaque-token" {
+		t.Fatalf("sessioner received token = %q, want opaque-token", session.got)
+	}
+}
+
+func TestMeMissingCookie(t *testing.T) {
+	h := newHandler(nil, &fakeSessioner{})
+	req := httptest.NewRequest(http.MethodGet, "/me", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusUnauthorized)
+	}
+}
+
+func TestMeInvalidCookie(t *testing.T) {
+	session := &fakeSessioner{err: app.ErrSessionNotFound}
+	h := newHandler(nil, session)
+	req := httptest.NewRequest(http.MethodGet, "/me", nil)
+	req.AddCookie(&http.Cookie{Name: "session", Value: "bogus"})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusUnauthorized)
+	}
+}
+
+func TestMeEmptyCookieValue(t *testing.T) {
+	session := &fakeSessioner{userID: "id"}
+	h := newHandler(nil, session)
+	req := httptest.NewRequest(http.MethodGet, "/me", nil)
+	req.AddCookie(&http.Cookie{Name: "session", Value: ""})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusUnauthorized)
+	}
+	if session.calls != 0 {
+		t.Fatalf("sessioner must not be consulted for an empty cookie, got %d calls", session.calls)
 	}
 }
