@@ -108,16 +108,10 @@ go test -race ./...
 go vet ./...
 go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 run ./...
 
-# 실제 Postgres/HTTP 검증
-docker compose up -d postgres
-export DATABASE_URL="postgres://app:app@127.0.0.1:5432/chat?sslmode=disable"
-export PGTEST_URL="$DATABASE_URL"
-go test -race ./internal/adapter/postgres
-ADDR=127.0.0.1:8080 go run ./cmd/server &
-curl -s -X POST http://127.0.0.1:8080/signup \
-  -H 'content-type: application/json' \
-  -d '{"email":"a@b.com","password":"secret","nickname":"nick"}'
-docker compose down -v
+# 별도로 준비한 일회용 PostgreSQL DB를 지정한 경우 통합 테스트 포함
+PGTEST_URL="${TEST_DATABASE_URL:?테스트 DB의 DSN을 먼저 지정하세요}" go test -count=1 -race ./internal/adapter/postgres
 ```
+
+로컬 API와 PostgreSQL을 함께 시작하고 실제 가입 쿠키로 `/me`를 확인하는 명령은 [루트 README](../README.md)에 있다. 기본 Compose의 PostgreSQL 포트는 컨테이너 내부에서만 열리므로, 호스트에서 통합 테스트를 실행할 때는 호스트에서 접근 가능한 테스트 전용 DB의 DSN을 `TEST_DATABASE_URL`로 지정한다.
 
 Postgres 이미지는 `postgres:16.6-alpine`으로 고정한다.

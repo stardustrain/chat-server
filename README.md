@@ -1,158 +1,53 @@
 # chat-server
 
-대화방, 참여 권한, 메시지 저장과 수신자 결정을 구현할 Go 서버 프로젝트다.
-채팅 서버가 수신자와 이벤트를 정하면 EDS가 연결된 클라이언트로 전달한다.
+이메일로 가입한 사용자를 PostgreSQL에 저장하고, 가입과 동시에 브라우저에 로그인 세션 쿠키를 발급하는 Go HTTP 서버다. React 클라이언트와 EDS는 `GET /me`를 호출해 이 쿠키가 어느 사용자의 것인지 확인한다.
 
-현재 실행 가능한 코드는 Go 템플릿의 두 예제다. 루트에서
-`go run ./cmd/example status`를 실행하면 `ready`가 출력된다.
-HTTP 서버와 Redis를 함께 실행하는 방법은 [HTTP/Redis 예제](examples/http-redis/README.md)에 있다.
+## 1. 로컬 서버 실행
 
-## 구성
+OrbStack 또는 Docker Desktop을 켠 뒤 저장소 루트에서 실행한다. Compose가 PostgreSQL과 Go API를 함께 시작하고, API가 시작될 때 `users`와 `sessions` 테이블을 만든다. 호스트에 Go나 PostgreSQL을 따로 설치할 필요는 없다.
 
-| 경로 | 역할 |
+```sh
+docker compose -p chat-local -f server/compose.yaml up --build -d --wait
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/me
+```
+
+쿠키 없이 호출한 `/me`에서 **401**이 나오면 서버가 요청을 받고 있다. API는 `127.0.0.1:8080`에 열리고 PostgreSQL은 Compose 내부에서 접근한다.
+
+## 2. 가입한 브라우저처럼 API 확인
+
+새 터미널에서 아래 명령을 차례로 실행한다. `curl`이 임시 파일에 쿠키를 보관해 다음 요청에 보낸다. 같은 이메일로 다시 가입하면 `409`가 나온다.
+
+```sh
+jar=$(mktemp)
+email="local-$(date +%s)@example.test"
+curl -sS -w '\nHTTP %{http_code}\n' -c "$jar" http://127.0.0.1:8080/signup \
+  -H 'Content-Type: application/json' \
+  -d "{\"email\":\"$email\",\"password\":\"local-demo-password\",\"nickname\":\"테스터\"}"
+curl -sS -w '\nHTTP %{http_code}\n' -b "$jar" http://127.0.0.1:8080/me
+rm "$jar"
+```
+
+첫 응답은 `201`, 두 번째는 `200`이며 본문의 `user_id`가 같다. 브라우저에서 확인하려면 이 API를 켜둔 채 EDS와 `chat-client`를 띄우고 클라이언트에서 가입한다. `curl`과 브라우저는 서로의 쿠키를 공유하지 않는다.
+
+## 서비스 관리
+
+저장소 루트에서 실행한다. `stop` 후 `start`하면 같은 컨테이너와 가입 데이터를 다시 사용한다.
+
+```sh
+docker compose -p chat-local -f server/compose.yaml logs --tail 50 server
+docker compose -p chat-local -f server/compose.yaml stop
+docker compose -p chat-local -f server/compose.yaml start
+```
+
+## 구조와 테스트
+
+| 위치 | 용도 |
 | --- | --- |
-| `go.mod` | 코어 모듈 `example.com/chat-server`, `go 1.27.4` |
-| `cmd/example` | 실행 진입점. 구체 구현을 조립한다 |
-| `internal/app` | 앱 서비스. 소비자 인터페이스 `Source`로 외부 기능을 호출 |
-| `internal/adapter/memory` | `Source`의 메모리 구현 (방어적 복사) |
-| `internal/cmd/commentlint` | Go 소스의 주석 금지를 검사하는 stdlib-only 도구 |
-| `.golangci.yml` | depguard로 import 경계를 강제 |
-| `Taskfile.yml` | `task check` = 포맷 + race 테스트 + lint (주석 검사 포함) |
-| `examples/http-redis` | HTTP liveness/readiness + Redis PING 예제 (자체 모듈) |
+| `server/cmd/server` | 마이그레이션을 적용하고 HTTP 서버를 시작한다. |
+| `server/internal/httpapi` · `server/internal/app` | HTTP 요청 검증, 가입과 세션 확인을 담당한다. |
+| `server/internal/adapter/postgres` · `server/migrations` | 사용자와 세션을 저장한다. 비밀번호는 bcrypt 해시, 세션 토큰은 SHA-256 다이제스트로 보관한다. |
+| `cmd/example` · `examples/http-redis` | Go 템플릿에서 온 독립 예제다. |
 
-## 코어
+Go 1.27.4 및 Task가 있으면 루트에서 `task check`로 포맷, 빌드, race 테스트와 린트를 실행한다. Task를 따로 설치하지 않았다면 `go run github.com/go-task/task/v3/cmd/task@v3.54.0 check`를 쓸 수 있다. DB 통합 테스트에는 전용 PostgreSQL 연결 문자열(`PGTEST_URL`)이 필요하다. [API 계약, 세션 만료와 서버 설정](server/README.md)
 
-진입점이 앱 서비스와 메모리 구현을 연결한다. 앱은 구체 어댑터를 import하지
-않고 인터페이스 `Source`만 의존한다(역의존성).
-
-```go
-type Source interface {
-    Lookup(ctx context.Context, key string) (string, bool, error)
-}
-func New(source Source) *Service
-func (s *Service) Lookup(ctx context.Context, key string) (string, error)
-```
-
-실행:
-
-```sh
-go run ./cmd/example status      # -> ready
-```
-
-검증:
-
-```sh
-task check      # gofmt, go test -race ./..., 주석 검사, golangci-lint run ./...
-```
-
-`task check`는 CI에서도 같은 타깃을 쓴다. Task와 golangci-lint는 버전 고정
-으로 `go run`으로 실행한다(Task `v3.54.0`, golangci-lint `v2.15.0`), 그래서
-전역 설치는 필요 없다:
-
-```sh
-task check
-task verify-config     # golangci-lint 설정 스키마 검증
-```
-
-Task가 PATH에 없으면 고정 버전으로 `go run`해서 실행한다:
-
-```sh
-go run github.com/go-task/task/v3/cmd/task@v3.54.0 check
-```
-
-로컬 설치가 필요하면 고정 버전을 임시 `GOBIN`에 설치한 뒤 그 바이너리를
-사용한다. `go env GOBIN`이 비어 있을 수 있으므로 임시 디렉터리를 명시적으로
-세팅한다:
-
-```sh
-export GOBIN="$(mktemp -d)/bin"
-go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
-go install github.com/go-task/task/v3/cmd/task@v3.54.0
-"$GOBIN/task" check GOLANGCI_LINT="$GOBIN/golangci-lint"
-"$GOBIN/task" verify-config GOLANGCI_LINT="$GOBIN/golangci-lint"
-```
-
-### import 경계
-
-depguard strict 모드로 각 패키지 경로의 허용 import를 제한한다.
-
-- `cmd/example` → `internal/app`, `internal/adapter/memory`
-- `internal/app` → 표준 라이브러리만 (어댑터 import 금지)
-- `internal/adapter/memory` → 표준 라이브러리만
-- `internal/cmd/commentlint` → 표준 라이브러리만
-
-규칙은 서로 겹치지 않는다. 새 패키지 경로를 추가할 때 `.golangci.yml`의
-depguard 규칙에 그 경로 전용 `files` glob을 추가한다. depguard는 디렉터리
-바로 안의 파일을 `**/*`로 매칭하지 않으므로 단일 레벨 glob
-`${config-path}/<dir>/*.go`를 쓰고, 중첩 디렉터리는 `<dir>/*.go`와
-`<dir>/<sub>/*.go`를 명시한다. 규칙에 매칭하지 않는 경로는 제한을 받지
-않는다.
-
-### 주석 금지 정책
-
-Go 소스(`.go`, 테스트 포함)에는 어떤 주석도 두지 않는다. 라인·블록 주석,
-`//go:build`·`//go:generate`·`//go:embed`·`//nolint` 지시어까지 모두
-위반이다. `internal/cmd/commentlint`가 소스 루트를 순회해 위반이 있으면
-`파일:줄:열`로 출력하고 비영수 종료한다. 문자열·raw 문자열· Rune 리터럴 안에
-들어 있는 `//`·`/*`은 주석이 아니므로 통과한다. Git 메타데이터와 프로젝트
-루트 밖 의존성은 검사하지 않는다. `task lint`가 이 검사 후 golangci-lint를
-실행하므로 `task check`와 CI가 정책을 강제한다.
-
-### 음성 검사
-
-컴파일되는 import 위반도 실패하는지 확인한다. 앱 패키지가 금지된 역참조
-(`internal/app` → `internal/adapter/memory`)를 가져도 `go test`는 컴파일되지만
-depguard가 실패한다. 제품 트리에 금지 파일을 남기지 않으므로, 매번 고유한
-임시 디렉터리에 모듈 전체를 복사해 검사한다:
-
-```sh
-work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
-cp -R . "$work/core"
-cat > "$work/core/internal/app/violation.go" <<'EOF'
-package app
-
-import "example.com/chat-server/internal/adapter/memory"
-
-func Use() *memory.Source { return memory.New(nil) }
-EOF
-cd "$work/core"
-go test ./...                    # 성공 (컴파일 됨)
-go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 run ./...
-                                # 실패: depguard 오류
-```
-
-## 예제: HTTP/Redis
-
-`examples/http-redis`는 자체 모듈 `example.com/http-redis-example`이며,
-코어와 독립적으로 빌드 및 테스트된다.
-
-- `internal/httpapi` → 표준 라이브러리만. `New(pinger Pinger) http.Handler`
-- `internal/adapter/redishealth` → 표준 라이브러리 + go-redis. `Pinger`가
-  `httpapi.Pinger`를 암시적으로 만족
-- `cmd/server` → `httpapi`, `redishealth`
-
-진입점은 `Close()`로 Redis 연결을 닫고, 신호 기반 graceful shutdown과
-`ReadHeaderTimeout`을 적용한다. readiness는 유한한 deadline으로 Redis를
-탐침하며, Redis 오류 문자열을 응답에 노출하지 않는다. `compose.yaml`은
-버전 고정 이미지 `redis:8.8.4-alpine`를 사용한다.
-
-검증 (데몬 실행 중):
-
-```sh
-cd examples/http-redis
-go test -race ./...
-go vet ./...
-go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 run ./...
-docker compose config --quiet
-docker compose up --build -d
-curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/livez   # 200
-curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/readyz  # 200
-docker compose stop redis
-curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/readyz  # 503
-curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/livez   # 200
-docker compose down -v
-```
-
-환경 변수: `ADDR`(기본 `127.0.0.1:8080`), `REDIS_ADDR`(기본
-`127.0.0.1:6379`).
+향후 채팅 서버는 대화방과 참여자, 메시지를 PostgreSQL에 저장하고 다시 접속한 사용자의 대화 기록 조회를 담당할 예정이다. 메시지 저장을 커밋한 뒤 수신자와 이벤트를 EDS에 보내면 EDS가 연결된 클라이언트로 전달하는 구조다. 현재 브라우저로 확인할 수 있는 범위는 가입과 로그인 세션이다.
