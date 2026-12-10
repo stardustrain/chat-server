@@ -9,6 +9,15 @@ tasks:
     desc: Format check, race tests, and lint.
     deps: [fmtcheck, test, lint, server]
 
+  integration:
+    desc: Run the PostgreSQL adapter tests against a dedicated test database.
+    dir: server
+    preconditions:
+      - sh: test -n "$PGTEST_URL"
+        msg: Set PGTEST_URL to the test database URL.
+    cmds:
+      - go test -count=1 -race ./internal/adapter/postgres
+
   server:
     desc: Build, race-test, and lint the email-signup server module.
     cmds:
@@ -34,9 +43,10 @@ tasks:
         fi
 
   test:
-    desc: Run race tests for the core module.
+    desc: Run race tests for the core module and the HTTP/Redis example.
     cmds:
       - go test -race ./...
+      - (cd examples/http-redis && go test -race ./...)
 
   lint:
     desc: Run the no-comment checker and the pinned golangci-lint.

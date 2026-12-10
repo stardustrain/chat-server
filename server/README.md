@@ -99,25 +99,22 @@ Max-Age가 7일(세션 만료와 동일)이다. `Secure` 속성은 로컬 HTTP�
 `COOKIE_SECURE`(기본 `false`; 프로덕션 HTTPS에서는 `true`로 설정해
 `Secure` cookie를 발행한다).
 
-테스트는 표준 `testing`으로 작성했다. Postgres가 필요한 통합 테스트는
-`PGTEST_URL`(또는 `DATABASE_URL`)이 없으면 스킵한다.
+저장소 루트에서 `task check`를 실행하면 포맷, race 테스트, 린트를 검사한다.
+PostgreSQL 검증은 `PGTEST_URL`에 지정한 DB에서 각 테스트의 스키마를 만들고 종료 시 삭제한다.
+`task integration`은 접속 설정이 누락되면 실패한다. 로컬 실행용 `DATABASE_URL`은 테스트 입력으로 사용하지 않는다.
+
+폐기할 DB를 띄워 실제 마이그레이션, 가입 중복 처리, 세션 생성·만료와 롤백을 검증하려면 저장소 루트에서 실행한다.
 
 ```sh
-cd server
-go test -race ./...
-go vet ./...
-go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 run ./...
-
-# 실제 Postgres/HTTP 검증
-docker compose up -d postgres
-export DATABASE_URL="postgres://app:app@127.0.0.1:5432/chat?sslmode=disable"
-export PGTEST_URL="$DATABASE_URL"
-go test -race ./internal/adapter/postgres
-ADDR=127.0.0.1:8080 go run ./cmd/server &
-curl -s -X POST http://127.0.0.1:8080/signup \
-  -H 'content-type: application/json' \
-  -d '{"email":"a@b.com","password":"secret","nickname":"nick"}'
-docker compose down -v
+(
+  set -eu
+  db=$(docker run -d --rm -e POSTGRES_PASSWORD=test -p 127.0.0.1::5432 postgres:16.6-alpine)
+  trap 'docker rm -fv "$db" >/dev/null' EXIT
+  until docker exec "$db" pg_isready -h 127.0.0.1 -U postgres >/dev/null; do sleep 1; done
+  port=$(docker port "$db" 5432/tcp)
+  export PGTEST_URL="postgres://postgres:test@${port}/postgres?sslmode=disable"
+  go run github.com/go-task/task/v3/cmd/task@v3.54.0 integration
+)
 ```
 
 Postgres 이미지는 `postgres:16.6-alpine`으로 고정한다.
