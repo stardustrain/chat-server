@@ -2,63 +2,81 @@ package postgres
 
 import (
 	"context"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"example.com/chat-server/server/internal/app"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"golang.org/x/crypto/bcrypt"
 )
 
-func testDSN() (string, bool) {
+func newTestStore(t *testing.T) *Store {
+	t.Helper()
 	dsn := os.Getenv("PGTEST_URL")
 	if dsn == "" {
-		dsn = os.Getenv("DATABASE_URL")
+		t.Skip("set PGTEST_URL to run PostgreSQL integration tests")
 	}
-	if dsn == "" {
-		return "", false
-	}
-	return dsn, true
-}
-
-func migrationSQL(t *testing.T) string {
-	t.Helper()
-	data, err := os.ReadFile("../../../migrations/0001_init.sql")
-	if err != nil {
-		t.Fatalf("read migration 0001: %v", err)
-	}
-	combined := string(data)
-	combined += "\n"
-	data, err = os.ReadFile("../../../migrations/0002_sessions.sql")
-	if err != nil {
-		t.Fatalf("read migration 0002: %v", err)
-	}
-	combined += string(data)
-	return combined
-}
-
-func newTestStore(t *testing.T) (*Store, string) {
-	t.Helper()
-	dsn, ok := testDSN()
-	if !ok {
-		t.Skip("PGTEST_URL/DATABASE_URL not set")
-	}
-
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	t.Cleanup(cancel)
-
-	if err := Migrate(ctx, dsn, migrationSQL(t)); err != nil {
-		t.Fatalf("Migrate: %v", err)
+	admin, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
 	}
-
+	t.Cleanup(func() { _ = admin.Close(context.Background()) })
+	schema := "chat_test_" + strings.ToLower(rand.Text())
+	if _, err := admin.Exec(ctx, "CREATE SCHEMA "+schema); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cleanupCtx, stop := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stop()
+		if _, err := admin.Exec(cleanupCtx, "DROP SCHEMA "+schema+" CASCADE"); err != nil {
+			t.Errorf("remove test schema: %v", err)
+		}
+	})
+	if strings.HasPrefix(dsn, "postgres://") || strings.HasPrefix(dsn, "postgresql://") {
+		target, err := url.Parse(dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		params := target.Query()
+		params.Set("search_path", schema)
+		target.RawQuery = params.Encode()
+		dsn = target.String()
+	} else {
+		dsn += " search_path=" + schema
+	}
+	files, err := filepath.Glob("../../../migrations/*.sql")
+	if err != nil || len(files) == 0 {
+		t.Fatalf("find migrations: %v (files %v)", err, files)
+	}
+	for _, file := range files {
+		sql, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := Migrate(ctx, dsn, string(sql)); err != nil {
+			t.Fatalf("apply %s: %v", file, err)
+		}
+	}
 	store, err := New(ctx, dsn)
 	if err != nil {
-		t.Fatalf("New: %v", err)
+		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
-	return store, dsn
+	return store
 }
 
 func TestMigrateAndCreateUser(t *testing.T) {
-	store, _ := newTestStore(t)
+	store := newTestStore(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
@@ -67,15 +85,8 @@ func TestMigrateAndCreateUser(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Hash: %v", err)
 	}
-	if !strings.HasPrefix(hash, "$2") {
-		t.Fatalf("hash %q is not a bcrypt hash", hash)
-	}
 
 	email := "alice@example.com"
-	if _, err := store.pool.Exec(ctx, `DELETE FROM users WHERE email = $1`, email); err != nil {
-		t.Fatalf("cleanup: %v", err)
-	}
-	t.Cleanup(func() { _, _ = store.pool.Exec(ctx, `DELETE FROM users WHERE email = $1`, email) })
 
 	const ttl = 7 * 24 * time.Hour
 	if err := store.CreateUserAndSession(ctx, email, "alice", hash, "11111111-1111-4111-8111-111111111111", "deadbeef", ttl); err != nil {
@@ -94,15 +105,15 @@ func TestMigrateAndCreateUser(t *testing.T) {
 	if gotHash != hash {
 		t.Fatalf("stored hash = %q, want %q", gotHash, hash)
 	}
-	if strings.Contains(gotHash, "s3cr3t") {
-		t.Fatalf("stored hash leaks the plaintext password")
+	if err := bcrypt.CompareHashAndPassword([]byte(gotHash), []byte("s3cr3t")); err != nil {
+		t.Fatalf("stored hash does not verify the submitted password: %v", err)
 	}
 
 	var digest, userID string
-	var expiresAt time.Time
+	var expiresAt, createdAt time.Time
 	if err := store.pool.QueryRow(ctx,
-		`SELECT token_digest, user_id, expires_at FROM sessions WHERE user_id = $1`, "11111111-1111-4111-8111-111111111111").
-		Scan(&digest, &userID, &expiresAt); err != nil {
+		`SELECT token_digest, user_id, expires_at, created_at FROM sessions WHERE user_id = $1`, "11111111-1111-4111-8111-111111111111").
+		Scan(&digest, &userID, &expiresAt, &createdAt); err != nil {
 		t.Fatalf("select session: %v", err)
 	}
 	if digest != "deadbeef" {
@@ -111,20 +122,17 @@ func TestMigrateAndCreateUser(t *testing.T) {
 	if userID != "11111111-1111-4111-8111-111111111111" {
 		t.Fatalf("session user_id = %q, want the created user id", userID)
 	}
-	if expiresAt.Before(time.Now()) {
-		t.Fatalf("session expires_at = %v, want in the future", expiresAt)
+	if got := expiresAt.Sub(createdAt); got != ttl {
+		t.Fatalf("session lifetime = %s, want %s", got, ttl)
 	}
 }
 
 func TestConcurrentDuplicateEmailInsertsOnce(t *testing.T) {
-	store, _ := newTestStore(t)
+	store := newTestStore(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
 	email := "concurrent@example.com"
-	if _, err := store.pool.Exec(ctx, `DELETE FROM users WHERE email = $1`, email); err != nil {
-		t.Fatalf("cleanup: %v", err)
-	}
 
 	const n = 16
 	errs := make([]error, n)
@@ -133,7 +141,7 @@ func TestConcurrentDuplicateEmailInsertsOnce(t *testing.T) {
 		go func(i int) {
 			defer func() { done <- struct{}{} }()
 			errs[i] = store.CreateUserAndSession(ctx, email, "nick", "$2b$10$hash",
-				"22222222-2222-4222-8222-222222222222", "digest"+string(rune('a'+i)), 7*24*time.Hour)
+				fmt.Sprintf("22222222-2222-4222-8222-%012d", i), fmt.Sprintf("digest-%d", i), 7*24*time.Hour)
 		}(i)
 	}
 	for i := 0; i < n; i++ {
@@ -144,6 +152,8 @@ func TestConcurrentDuplicateEmailInsertsOnce(t *testing.T) {
 	for _, e := range errs {
 		if e == nil {
 			one++
+		} else if !errors.Is(e, app.ErrEmailExists) {
+			t.Fatalf("competing signup returned %v, want ErrEmailExists", e)
 		}
 	}
 	if one != 1 {
@@ -167,44 +177,53 @@ func TestConcurrentDuplicateEmailInsertsOnce(t *testing.T) {
 	}
 }
 
-func TestDuplicateEmailReturnsError(t *testing.T) {
-	store, _ := newTestStore(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-
-	email := "dup@example.com"
-	if _, err := store.pool.Exec(ctx, `DELETE FROM users WHERE email = $1`, email); err != nil {
-		t.Fatalf("cleanup: %v", err)
+func TestIDCollisionDoesNotReportDuplicateEmail(t *testing.T) {
+	store := newTestStore(t)
+	ctx := t.Context()
+	const id = "11111111-1111-4111-8111-111111111111"
+	if err := store.CreateUserAndSession(ctx, "first@example.test", "first", "hash", id, "first", time.Hour); err != nil {
+		t.Fatal(err)
 	}
-	t.Cleanup(func() { _, _ = store.pool.Exec(ctx, `DELETE FROM users WHERE email = $1`, email) })
-
-	if err := store.CreateUserAndSession(ctx, email, "a", "$2b$10$hash",
-		"33333333-3333-4333-8333-333333333333", "digest-a", 7*24*time.Hour); err != nil {
-		t.Fatalf("first CreateUserAndSession: %v", err)
+	err := store.CreateUserAndSession(ctx, "other@example.test", "other", "hash", id, "other", time.Hour)
+	if err == nil || errors.Is(err, app.ErrEmailExists) {
+		t.Fatalf("different emails with the same generated ID: got %v, want a storage error", err)
 	}
+}
 
-	err := store.CreateUserAndSession(ctx, email, "b", "$2b$10$hash",
-		"44444444-4444-4444-8444-444444444444", "digest-b", 7*24*time.Hour)
-	if err == nil {
-		t.Fatal("expected duplicate email to fail")
+func TestSessionInsertFailureRollsBackSignup(t *testing.T) {
+	store := newTestStore(t)
+	ctx := t.Context()
+	const owner = "11111111-1111-4111-8111-111111111111"
+	const other = "22222222-2222-4222-8222-222222222222"
+	const digest = "same-digest"
+	if err := store.CreateUserAndSession(ctx, "first@example.test", "first", "hash", owner, digest, time.Hour); err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(strings.ToLower(err.Error()), "email already registered") {
-		t.Fatalf("error = %v, want it to surface the duplicate-email case", err)
+	err := store.CreateUserAndSession(ctx, "second@example.test", "second", "hash", other, digest, time.Hour)
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "23505" {
+		t.Fatalf("duplicate session digest: got %v, want unique violation", err)
+	}
+	var exists bool
+	if err := store.pool.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM users WHERE id = $1)", other).Scan(&exists); err != nil {
+		t.Fatal(err)
+	}
+	if exists {
+		t.Fatal("user survived failed session insert")
+	}
+	if got, err := store.GetUserByDigest(ctx, digest); err != nil || got != owner {
+		t.Fatalf("original session owner = %q, %v", got, err)
 	}
 }
 
 func TestGetUserByDigest(t *testing.T) {
-	store, _ := newTestStore(t)
+	store := newTestStore(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
 	const digest = "abcdef0123456789abcdef"
 	const uid = "55555555-5555-4555-8555-555555555555"
 	email := "sess@example.com"
-	if _, err := store.pool.Exec(ctx, `DELETE FROM users WHERE email = $1`, email); err != nil {
-		t.Fatalf("cleanup: %v", err)
-	}
-	t.Cleanup(func() { _, _ = store.pool.Exec(ctx, `DELETE FROM users WHERE email = $1`, email) })
 
 	if err := store.CreateUserAndSession(ctx, email, "sess", "$2b$10$hash", uid, digest, 7*24*time.Hour); err != nil {
 		t.Fatalf("CreateUserAndSession: %v", err)
@@ -219,23 +238,19 @@ func TestGetUserByDigest(t *testing.T) {
 	}
 
 	_, err = store.GetUserByDigest(ctx, "nonexistent-digest")
-	if err == nil {
-		t.Fatal("expected error for unknown digest")
+	if !errors.Is(err, app.ErrSessionNotFound) {
+		t.Fatalf("unknown digest: got %v, want ErrSessionNotFound", err)
 	}
 }
 
 func TestGetUserByDigestExpires(t *testing.T) {
-	store, _ := newTestStore(t)
+	store := newTestStore(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
 	const digest = "expired0123456789expired0"
 	const uid = "66666666-6666-4666-8666-666666666666"
 	email := "expired@example.com"
-	if _, err := store.pool.Exec(ctx, `DELETE FROM users WHERE email = $1`, email); err != nil {
-		t.Fatalf("cleanup: %v", err)
-	}
-	t.Cleanup(func() { _, _ = store.pool.Exec(ctx, `DELETE FROM users WHERE email = $1`, email) })
 
 	if err := store.CreateUserAndSession(ctx, email, "expired", "$2b$10$hash", uid, digest, 7*24*time.Hour); err != nil {
 		t.Fatalf("CreateUserAndSession: %v", err)
@@ -246,8 +261,8 @@ func TestGetUserByDigestExpires(t *testing.T) {
 	}
 
 	_, err := store.GetUserByDigest(ctx, digest)
-	if err == nil {
-		t.Fatal("expected expired session to be rejected by the database")
+	if !errors.Is(err, app.ErrSessionNotFound) {
+		t.Fatalf("expired session: got %v, want ErrSessionNotFound", err)
 	}
 }
 

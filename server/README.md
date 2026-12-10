@@ -99,19 +99,30 @@ Max-Age가 7일(세션 만료와 동일)이다. `Secure` 속성은 로컬 HTTP�
 `COOKIE_SECURE`(기본 `false`; 프로덕션 HTTPS에서는 `true`로 설정해
 `Secure` cookie를 발행한다).
 
-테스트는 표준 `testing`으로 작성했다. Postgres가 필요한 통합 테스트는
-`PGTEST_URL`(또는 `DATABASE_URL`)이 없으면 스킵한다.
+저장소 루트에서 `task check`를 실행하면 포맷, race 테스트, 린트를 검사한다.
+PostgreSQL 검증은 `PGTEST_URL`에 지정한 DB에서 각 테스트의 스키마를 만들고 종료 시 삭제한다.
+`task integration`은 접속 설정이 누락되면 실패한다. 로컬 실행용 `DATABASE_URL`은 테스트 입력으로 사용하지 않는다.
+
+서버 모듈만 점검하려면 루트에서 다음 명령을 실행한다.
 
 ```sh
-cd server
-go test -race ./...
-go vet ./...
-go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 run ./...
-
-# 별도로 준비한 일회용 PostgreSQL DB를 지정한 경우 통합 테스트 포함
-PGTEST_URL="${TEST_DATABASE_URL:?테스트 DB의 DSN을 먼저 지정하세요}" go test -count=1 -race ./internal/adapter/postgres
+(cd server && go test -race ./... && go vet ./... && go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 run ./...)
 ```
 
-로컬 API와 PostgreSQL을 함께 시작하고 실제 가입 쿠키로 `/me`를 확인하는 명령은 [루트 README](../README.md)에 있다. 기본 Compose의 PostgreSQL 포트는 컨테이너 내부에서만 열리므로, 호스트에서 통합 테스트를 실행할 때는 호스트에서 접근 가능한 테스트 전용 DB의 DSN을 `TEST_DATABASE_URL`로 지정한다.
+폐기할 DB를 띄워 실제 마이그레이션, 가입 중복 처리, 세션 생성·만료와 롤백을 검증하려면 저장소 루트에서 실행한다.
+
+```sh
+(
+  set -eu
+  db=$(docker run -d --rm -e POSTGRES_PASSWORD=test -p 127.0.0.1::5432 postgres:16.6-alpine)
+  trap 'docker rm -fv "$db" >/dev/null' EXIT
+  until docker exec "$db" pg_isready -h 127.0.0.1 -U postgres >/dev/null; do sleep 1; done
+  port=$(docker port "$db" 5432/tcp)
+  export PGTEST_URL="postgres://postgres:test@${port}/postgres?sslmode=disable"
+  go run github.com/go-task/task/v3/cmd/task@v3.54.0 integration
+)
+```
+
+로컬 API와 PostgreSQL을 함께 시작하고 실제 가입 쿠키로 `/me`를 확인하는 명령은 [루트 README](../README.md)에 있다. 기본 Compose의 PostgreSQL 포트는 컨테이너 내부에서만 열리므로, 이미 준비한 테스트 전용 DB를 쓰려면 호스트에서 접근 가능한 DSN을 `PGTEST_URL`로 지정하고 루트에서 `task integration`을 실행한다.
 
 Postgres 이미지는 `postgres:16.6-alpine`으로 고정한다.

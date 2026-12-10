@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"example.com/chat-server/server/internal/app"
@@ -50,13 +49,14 @@ func (s *Store) CreateUserAndSession(ctx context.Context, email, nickname, passw
 	}()
 
 	const insertUser = `INSERT INTO users (id, email, nickname, password_hash, created_at)
-		VALUES ($1, $2, $3, $4, now())`
-	if _, err := tx.Exec(ctx, insertUser, userID, email, nickname, passwordHash); err != nil {
-		var pgErr *pgconn.PgError
-		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
-			return app.ErrEmailExists
-		}
+		VALUES ($1, $2, $3, $4, now())
+		ON CONFLICT (email) DO NOTHING`
+	tag, err := tx.Exec(ctx, insertUser, userID, email, nickname, passwordHash)
+	if err != nil {
 		return fmt.Errorf("postgres: create user: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return app.ErrEmailExists
 	}
 
 	const insertSession = `INSERT INTO sessions (user_id, token_digest, expires_at, created_at)
